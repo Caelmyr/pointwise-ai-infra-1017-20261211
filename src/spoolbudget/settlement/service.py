@@ -1,8 +1,18 @@
 from ..corpus.contracts import key
+from ..corpus.coverage import compute as coverage
+from ..packing.service import get
+from ..receipts.service import latest
 from ..reserve.service import job, read, require_open
 from ..utilization.service import report
-from .contracts import Claim, Release
+from .contracts import EARLY, RETAIN, Claim, Release
 from .transfers import credit, issue, movement, view
+
+
+def window_coverage(state, plan_name):
+    plan = get(state, plan_name)
+    heads = latest(state, plan_name)
+    window = state['windows'][plan['window']]
+    return coverage(plan, window, heads)
 
 
 def release(state, body):
@@ -17,17 +27,59 @@ def release(state, body):
     original = job(cycle, request.job)
     if original['held'] <= 0:
         raise ValueError('job has no capacity left to release')
+    measured = window_coverage(state, original['plan'])
+    if measured['remaining'] == 0:
+        # Every distinct valid position is proven: return the book reservation.
+        record = issue(cycle, request, original, measured, original['held'])
+        return {'status': 'released', **record, 'reservation_kept': original['held'],
+                'recovery_remaining': 0}
+
     readiness = report(state, {'plan': original['plan']})
-    if readiness['state'] != 'ready':
-        return {'status': 'held', 'job': request.job, 'reason': 'waiting-for-window', 'tokens': original['held']}
-    return {'status': 'released', **issue(cycle, request, original, readiness)}
+    if request.policy == RETAIN:
+        # Partial window, default policy: keep the whole reservation so training
+        # can rescan the full window; successor jobs continue to wait.
+        return {'status': 'held', 'job': request.job, 'reason': 'window-incomplete-retain',
+                'policy': RETAIN, 'tokens': original['held'], **_progress(measured, readiness)}
+
+    # Early release: only budget backed by proven distinct positions may leave.
+    already = sum(row['tokens'] for name, row in cycle['grants'].items()
+                  if row['source_job'] == request.job)
+    # Positions proven since the job's previous grant(s); never cumulative.
+    amount = measured['proven'] - already
+    if amount <= 0:
+        return {'status': 'held', 'job': request.job, 'reason': 'no-new-proven-positions',
+                'policy': EARLY, 'tokens': original['held'], **_progress(measured, readiness)}
+    if amount > original['held']:
+        raise ValueError('proven positions exceed the outstanding reservation')
+    record = issue(cycle, request, original, measured, amount)
+    # The reservation left behind must still cover every unproven valid position.
+    if original['held'] < measured['remaining']:
+        raise ValueError('remaining reservation cannot cover unproven positions')
+    return {'status': 'released', **record, 'reservation_kept': original['held'],
+            'recovery_remaining': measured['remaining']}
+
+
+def _progress(measured, readiness):
+    return {'proven_positions': measured['proven'], 'valid_positions': measured['valid'],
+            'remaining_positions': measured['remaining'],
+            'safe_completion': readiness['done_ratio'], 'state': readiness['state']}
 
 
 def claim(state, body):
     request = Claim.read(body)
     cycle = read(state, request.cycle)
     require_open(cycle)
-    return {'status': 'claimed', **credit(cycle, request)}
+    # Request identity is a cycle-wide idempotency key: check it before grant
+    # existence so a retried request cannot be turned into a second receipt by
+    # pointing it at another (or missing) grant.
+    for row in cycle['withdrawals']:
+        if row['request'] == request.request and (row['job'], row['grant']) != (request.job, request.grant):
+            raise ValueError('request id already seals a different withdrawal')
+    if request.job not in cycle['waiting']:
+        raise KeyError('job has no registered successor demand')
+    if request.grant not in cycle['grants']:
+        raise KeyError('grant does not exist')
+    return credit(cycle, request)
 
 
 def grant_status(state, body):
@@ -60,6 +112,7 @@ def audit_grants(state, body):
     empty = []
     seen_requests = set()
     repeated_requests = []
+    request_conflicts = []
     for entry in entries:
         if entry['open'] == 0:
             empty.append(entry['grant'])
@@ -70,7 +123,17 @@ def audit_grants(state, body):
         if identity in seen_requests:
             repeated_requests.append({'job': row['job'], 'request': row['request']})
         seen_requests.add(identity)
-    return {'cycle': body['cycle'], 'spent': empty, 'overdrawn': excess, 'duplicate_requests': repeated_requests}
+    # A request id must seal exactly one withdrawal across the whole cycle.
+    requests = {}
+    for row in cycle['withdrawals']:
+        prior = requests.get(row['request'])
+        if prior is not None and prior != row:
+            request_conflicts.append({'request': row['request'],
+                                      'first': {'job': prior['job'], 'grant': prior['grant']},
+                                      'conflict': {'job': row['job'], 'grant': row['grant']}})
+        requests.setdefault(row['request'], row)
+    return {'cycle': body['cycle'], 'spent': empty, 'overdrawn': excess,
+            'duplicate_requests': repeated_requests, 'request_conflicts': request_conflicts}
 
 
 def audit_owner(state, body):

@@ -12,7 +12,11 @@ class TestUtilization(DeskCase):
         self.ack(DONE_LEFT, INTERRUPTED)
         view = self.ok('metrics report', {'plan': 'run'}, {'reported_done': 4, 'incomplete_tokens': 1, 'done_ratio': '1/2'})
         self.assertEqual(view['pending_chunks'], ['right'])
-        self.assertEqual(view['document_progress']['note'], {'scheduled': 8, 'finished': 4, 'partial': 1, 'waiting': 1})
+        note = view['document_progress']['note']
+        self.assertEqual({key: note[key] for key in ('scheduled', 'finished', 'partial', 'waiting')},
+                         {'scheduled': 8, 'finished': 4, 'partial': 1, 'waiting': 0})
+        self.assertEqual(note['proven_spans'], [[0, 3], [4, 5]])
+        self.assertEqual(note['remaining_spans'], [[5, 9]])
 
     def test_empty_valid_frame_has_no_ratio(self):
         other = {'window': 'empty', 'documents': [{**WINDOW['documents'][0], 'valid': []}]}

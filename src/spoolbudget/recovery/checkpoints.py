@@ -2,9 +2,10 @@ from hashlib import sha256
 from json import dumps
 
 
-def freeze(mark, window, pending, budget):
+def freeze(mark, window, pending, budget, proven=0, remaining=0):
     record = {'job': mark.job, 'checkpoint': mark.checkpoint, 'tick': mark.tick, 'window': window,
-              'pending': list(pending), 'reserved_at_checkpoint': budget}
+              'pending': list(pending), 'reserved_at_checkpoint': budget,
+              'proven_positions': proven, 'remaining_positions': remaining}
     proof = dumps(record, sort_keys=True, separators=(',', ':')).encode()
     return {**record, 'proof': sha256(proof).hexdigest()}
 

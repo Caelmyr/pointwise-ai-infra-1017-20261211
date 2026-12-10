@@ -17,7 +17,8 @@ class TestSettlement(DeskCase):
         self.ack(DONE_LEFT)
         response = self.ok('grant release', {'cycle': 'night', 'job': 'train', 'grant': 'later'},
                            {'status': 'held', 'job': 'train', 'tokens': 8})
-        self.assertEqual(response['reason'], 'waiting-for-window')
+        self.assertEqual(response['reason'], 'window-incomplete-retain')
+        self.assertEqual(response['remaining_positions'], 4)
         self.fails(KeyError, 'grant status', {'cycle': 'night', 'grant': 'later'})
 
     def test_grant_issue_idempotence_survives_new_file_open(self):

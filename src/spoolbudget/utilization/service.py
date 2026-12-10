@@ -1,21 +1,34 @@
 from ..packing.service import get
 from ..receipts.service import latest
 from .contracts import Frame, Snapshot
-from .metrics import batch_totals, by_document, rate
+from .metrics import by_document, rate
 
 
 def report(state, body):
     query = Frame.read(body)
     plan = get(state, query.plan)
-    receipts = latest(state, query.plan)
-    window = state['windows'][plan['window']]
-    chunks = plan['chunks']
+    heads = latest(state, query.plan)
     if query.worker is not None:
-        chunks = {key: row for key, row in chunks.items() if row['worker'] == query.worker}
-    complete, partial, scheduled, pending, seen = batch_totals(chunks, receipts)
-    totals = Snapshot(query.plan, plan['window'], window['tokens'], scheduled, complete, partial, pending)
-    return {**totals.export(), 'window_digest': window['digest'], 'worker': query.worker,
-            'document_progress': by_document(chunks, seen)}
+        heads = {chunk: row for chunk, row in heads.items() if row['worker'] == query.worker}
+    window = state['windows'][plan['window']]
+    from ..corpus.coverage import compute
+
+    covered = compute(plan, window, heads, worker=query.worker)
+    totals = Snapshot(query.plan, plan['window'], covered['valid'], covered['scheduled'],
+                      covered['proven'], covered['interrupted'], covered['pending_chunks'])
+    documents = by_document(covered)
+    # Chunk-level waiting/partial counters are still exposed per document.
+    for name, chunk in plan['chunks'].items():
+        if query.worker is not None and chunk['worker'] != query.worker:
+            continue
+        row = documents[chunk['doc']]
+        receipt = heads.get(name)
+        if receipt is None:
+            row['waiting'] += 1
+        elif receipt['status'] != 'ok':
+            row['partial'] += 1
+    return {**totals.export(), 'window_digest': covered['window_digest'], 'worker': query.worker,
+            'document_progress': dict(sorted(documents.items()))}
 
 
 def compare(state, body):
@@ -61,7 +74,7 @@ def estimate(state, body):
         group = by_worker.setdefault(row['worker'], {'complete': 0, 'remaining': 0, 'interrupted': 0})
         receipt = receipts.get(name)
         if receipt and receipt['status'] == 'ok':
-            group['complete'] += receipt['count']
+            group['complete'] += row['usable_tokens']
         else:
             group['remaining'] += row['usable_tokens']
             group['interrupted'] += receipt['count'] if receipt else 0
