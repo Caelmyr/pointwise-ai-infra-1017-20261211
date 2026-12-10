@@ -1,0 +1,9 @@
+services:
+  app:
+    build: .
+    ports:
+      - "127.0.0.1:21296:8090"
+    volumes:
+      - ledger:/ledger
+volumes:
+  ledger:
